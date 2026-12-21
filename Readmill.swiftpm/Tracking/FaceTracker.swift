@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import QuartzCore
 import Vision
 import os
@@ -76,14 +76,13 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 return .unavailable
             }
         }
-        let session = self.session
-        queue.async { session.startRunning() }
+        // `self` is Sendable (it guards its own state), so capture it rather than the session.
+        queue.async { self.session.startRunning() }
         return .running
     }
 
     func stop() {
-        let session = self.session
-        queue.async { session.stopRunning() }
+        queue.async { self.session.stopRunning() }
     }
 
     private func configure(_ device: AVCaptureDevice) throws {
