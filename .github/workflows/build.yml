@@ -1,0 +1,46 @@
+name: Build
+
+# Compiles the app against the real iOS SDK on a GitHub-hosted Mac, so compile errors show up
+# without a Mac of our own. It does not run the app (no camera on the runner).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: Readmill.swiftpm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: List schemes
+        run: xcodebuild -list
+
+      - name: Build for iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -scheme Readmill \
+            -destination 'generic/platform=iOS Simulator' \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build.log
+      - name: Summarise errors
+        if: failure()
+        run: grep -E "error:|warning:" build.log | sort -u | head -100 || true
+
+  sim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run filter simulation
+        run: python3 Research/predictor_sim.py
