@@ -1,5 +1,7 @@
 import Foundation
 
+// Research/predictor_sim.py mirrors the filter in this file. Change both together.
+
 /// One head-position measurement from the camera.
 ///
 /// Coordinates are in metres, in the plane of the screen, from the user's point of view:
@@ -57,6 +59,9 @@ struct AxisFilter: Sendable {
 /// Running and walking make the head bounce once per step, so the time between upward crossings
 /// is the step period. Crossings are interpolated between camera frames, which matters at
 /// 15–30 fps where a frame is a large fraction of a step.
+///
+/// Camera noise also crosses zero, at random intervals. A rhythm only counts as locked after
+/// several crossings in a row agree on the period, so noise while standing still doesn't lock.
 struct RhythmEstimator: Sendable {
     /// Seconds per step (one vertical bounce).
     private(set) var period: Double?
@@ -69,6 +74,8 @@ struct RhythmEstimator: Sendable {
     private var armed = false
     private var high = 0.0
     private var low = 0.0
+    /// Crossings in a row whose period agreed with the estimate (with some forgiveness).
+    private(set) var consistentSteps = 0
 
     /// The signal must dip this far below zero before an upward crossing counts (hysteresis
     /// against camera noise while standing still).
@@ -77,6 +84,17 @@ struct RhythmEstimator: Sendable {
     static let validPeriods: ClosedRange<Double> = 0.25...0.9
     /// Rhythm is considered lost this long after the last crossing.
     static let staleAfter: TimeInterval = 2
+    /// A new period agrees with the estimate if within this fraction of it.
+    static let periodTolerance = 0.2
+    /// Agreeing periods needed before the rhythm counts as locked.
+    static let stepsToLock = 2
+    /// Cap on the agreement count, so one odd step during a long walk doesn't drop the lock
+    /// but a few in a row do.
+    static let maxConsistentSteps = 6
+    /// Compensation fades in as the measured peak-to-peak bounce grows from `gateStart` to
+    /// `gateFull` (metres). Standing-still jitter is a few millimetres; walking is 2–6 cm.
+    static let gateStart = 0.008
+    static let gateFull = 0.015
 
     mutating func update(value: Double, time: TimeInterval) {
         high = max(high, value)
@@ -90,7 +108,16 @@ struct RhythmEstimator: Sendable {
             if let last = lastCrossing {
                 let p = crossing - last
                 if Self.validPeriods.contains(p) {
-                    period = period.map { 0.7 * $0 + 0.3 * p } ?? p
+                    if let current = period, abs(p - current) <= Self.periodTolerance * current {
+                        period = 0.7 * current + 0.3 * p
+                        consistentSteps = min(consistentSteps + 1, Self.maxConsistentSteps)
+                    } else {
+                        consistentSteps = max(consistentSteps - 1, 0)
+                        // Start over from this period once the old one has lost all support.
+                        if consistentSteps == 0 { period = p }
+                    }
+                } else {
+                    consistentSteps = max(consistentSteps - 1, 0)
                 }
             }
             lastCrossing = crossing
@@ -107,8 +134,14 @@ struct RhythmEstimator: Sendable {
 
     /// Radians per second of the vertical bounce, or nil if there is no current rhythm.
     func angularFrequency(at time: TimeInterval) -> Double? {
-        guard let period, let lastCrossing, time - lastCrossing < Self.staleAfter else { return nil }
+        guard let period, consistentSteps >= Self.stepsToLock,
+              let lastCrossing, time - lastCrossing < Self.staleAfter else { return nil }
         return 2 * .pi / period
+    }
+
+    /// 0...1: how much of the predicted bounce to apply, from the size of the measured bounce.
+    var compensationGate: Double {
+        min(max((peakToPeak - Self.gateStart) / (Self.gateFull - Self.gateStart), 0), 1)
     }
 
     func stepsPerMinute(at time: TimeInterval) -> Double? {
@@ -169,7 +202,8 @@ struct HeadMotionModel: Sendable {
             // samples without a motion model moves the page out of phase with the head,
             // which is worse than leaving it still.
             guard let w = rhythm.angularFrequency(at: last) else { return nil }
-            return SIMD2(Self.roll(x, by: h, omega: w / 2), Self.roll(y, by: h, omega: w))
+            let gate = rhythm.compensationGate
+            return SIMD2(Self.roll(x, by: h, omega: w / 2), Self.roll(y, by: h, omega: w)) * gate
         }
         // Rhythm prediction off: simple extrapolation, for comparison while tuning.
         let hh = min(h, Self.maxLinearHorizon)

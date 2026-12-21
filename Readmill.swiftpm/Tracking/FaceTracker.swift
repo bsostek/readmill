@@ -40,13 +40,21 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 
     // Vision state, touched only on `queue`.
     private let sequenceHandler = VNSequenceRequestHandler()
+    /// Face box (normalised image coordinates) that landmarks are fitted in. Its size comes
+    /// from the last full detection; between detections it is re-centred on the eyes.
     private var faceRegion: CGRect?
+    /// Eye midpoint minus box centre at the last detection, so re-centring keeps the box in
+    /// the same place relative to the face.
+    private var eyeOffsetInBox: CGVector?
+    /// Image size of the last frame; it changes when the camera image rotates.
+    private var lastImageSize: CGSize = .zero
     private var framesSinceDetection = 0
     private var eyeDistancePixels: Double?
-    /// Full face detection is the slow part on older iPads. Between detections, landmarks are
-    /// found inside the last face region, which is padded to cover the bounce.
-    private static let redetectEvery = 10
-    private static let regionPadding = 0.3
+    /// Full face detection is the slow part on older iPads, so it runs about once a second.
+    /// Landmarks are always fitted inside a box given to Vision, never one it picks itself:
+    /// fits in differently sized boxes disagree by a few millimetres, and a jump on every
+    /// re-detection looked like a step rhythm.
+    private static let redetectEvery = 30
 
     var smoothing: Double {
         get { shared.withLock { $0.smoothing } }
@@ -193,18 +201,44 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         let width = Double(CVPixelBufferGetWidth(pixelBuffer))
         let height = Double(CVPixelBufferGetHeight(pixelBuffer))
 
-        let request = VNDetectFaceLandmarksRequest()
-        if let region = faceRegion, framesSinceDetection < Self.redetectEvery {
-            request.inputFaceObservations = [VNFaceObservation(boundingBox: region)]
-            framesSinceDetection += 1
-        } else {
-            framesSinceDetection = 0
+        let size = CGSize(width: width, height: height)
+        if size != lastImageSize {
+            // The image rotated, so the old box is in the wrong place.
+            lastImageSize = size
+            faceRegion = nil
         }
 
+        if faceRegion == nil || framesSinceDetection >= Self.redetectEvery {
+            let detect = VNDetectFaceRectanglesRequest()
+            try? sequenceHandler.perform([detect], on: pixelBuffer, orientation: .up)
+            if let box = detect.results?.first?.boundingBox {
+                // Keep the current centre (which follows the eyes) and take only the new size,
+                // so a re-detection doesn't shift the fit.
+                if let current = faceRegion {
+                    faceRegion = CGRect(x: current.midX - box.width / 2, y: current.midY - box.height / 2,
+                                        width: box.width, height: box.height)
+                } else {
+                    faceRegion = box
+                    eyeOffsetInBox = nil
+                }
+                framesSinceDetection = 0
+            } else {
+                faceRegion = nil
+            }
+        }
+        guard let region = faceRegion else {
+            recordFrame(now: now, captureTime: captureTime, sample: nil)
+            return
+        }
+        framesSinceDetection += 1
+
+        let request = VNDetectFaceLandmarksRequest()
+        request.inputFaceObservations = [VNFaceObservation(boundingBox: region)]
         do {
             try sequenceHandler.perform([request], on: pixelBuffer, orientation: .up)
         } catch {
             faceRegion = nil
+            recordFrame(now: now, captureTime: captureTime, sample: nil)
             return
         }
 
@@ -216,20 +250,29 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             return
         }
 
-        if framesSinceDetection == 0 {
-            faceRegion = Self.padded(face.boundingBox)
-        }
-
         // Vision image coordinates: origin bottom-left, y up.
-        let size = CGSize(width: width, height: height)
-        let l = Self.centroid(leftEye.pointsInImage(imageSize: size))
-        let r = Self.centroid(rightEye.pointsInImage(imageSize: size))
+        // Each eye's position is the midpoint of its two corners. Corners stay put when the
+        // eyelid moves, whereas the centroid of the eye outline drops on every blink.
+        guard let l = Self.cornerMidpoint(leftEye.pointsInImage(imageSize: size)),
+              let r = Self.cornerMidpoint(rightEye.pointsInImage(imageSize: size)) else {
+            recordFrame(now: now, captureTime: captureTime, sample: nil)
+            return
+        }
         let mid = CGPoint(x: (l.x + r.x) / 2, y: (l.y + r.y) / 2)
         let eyeDistance = Double(hypot(l.x - r.x, l.y - r.y))
         guard eyeDistance > 4 else {
             recordFrame(now: now, captureTime: captureTime, sample: nil)
             return
         }
+
+        // Re-centre the box on the eyes for the next frame.
+        let midNormalised = CGPoint(x: mid.x / width, y: mid.y / height)
+        let offset = eyeOffsetInBox
+            ?? CGVector(dx: midNormalised.x - region.midX, dy: midNormalised.y - region.midY)
+        eyeOffsetInBox = offset
+        faceRegion = CGRect(x: midNormalised.x - offset.dx - region.width / 2,
+                            y: midNormalised.y - offset.dy - region.height / 2,
+                            width: region.width, height: region.height)
 
         // Eye spacing gives the scale (metres per pixel) without knowing the lens or distance.
         // It is smoothed heavily so blinks and noise don't rescale the motion.
@@ -264,15 +307,10 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         }
     }
 
-    private static func centroid(_ points: [CGPoint]) -> CGPoint {
-        guard !points.isEmpty else { return .zero }
-        let sum = points.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
-        let n = CGFloat(points.count)
-        return CGPoint(x: sum.x / n, y: sum.y / n)
-    }
-
-    private static func padded(_ box: CGRect) -> CGRect {
-        box.insetBy(dx: -box.width * regionPadding, dy: -box.height * regionPadding)
-            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+    /// Midpoint of the leftmost and rightmost points of an eye outline (its two corners).
+    private static func cornerMidpoint(_ points: [CGPoint]) -> CGPoint? {
+        guard let left = points.min(by: { $0.x < $1.x }),
+              let right = points.max(by: { $0.x < $1.x }) else { return nil }
+        return CGPoint(x: (left.x + right.x) / 2, y: (left.y + right.y) / 2)
     }
 }
